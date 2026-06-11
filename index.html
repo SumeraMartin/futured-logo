@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Futured — Brand Motion</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' fill='%23050505'/%3E%3Cg fill='%23ff5f00'%3E%3Cpolygon points='9.95,20 0,29.93 0,39.87 9.95,39.87 9.95,29.93 38.25,29.93 38.25,20'/%3E%3Cpolygon points='9.95,0 0,9.93 0,19.87 9.95,19.87 9.95,9.93 38.25,9.93 38.25,0'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: #050505; }
+  body { font-family: 'Inter', -apple-system, 'Helvetica Neue', sans-serif; }
+  #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; animation: fadein 1.1s ease-out .15s forwards; }
+  @keyframes fadein { to { opacity: 1; } }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,.55) 100%);
+  }
+  .ui {
+    position: fixed; color: rgba(255,255,255,.38); font-size: 11px;
+    letter-spacing: .14em; text-transform: uppercase; font-weight: 400;
+    user-select: none; opacity: 0; animation: fadein 1.2s ease-out 1s forwards;
+  }
+  #brand  { left: 28px;  bottom: 24px; }
+  #brand b { color: rgba(255,255,255,.8); font-weight: 600; }
+  #brand i { color: #ff5f00; font-style: normal; }
+  #hint   { right: 28px; bottom: 24px; text-align: right; }
+  #bar {
+    position: fixed; left: 0; bottom: 0; height: 2px; width: 0;
+    background: #ff5f00; opacity: .55; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vignette"></div>
+<div id="brand" class="ui"><b>Futured</b><i>&reg;</i> &nbsp;Brand in motion</div>
+<div id="hint" class="ui">Space — pause &nbsp;·&nbsp; Click — ripple</div>
+<div id="bar"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  // ---------- F geometry (units from the brand SVG, 40x40 viewBox) ----------
+  const LEG = 9.954, BAR = 9.932, STEP_H = 19.868, FW = 38.253, F_H = 39.868;
+  const UX = FW;     // horizontal pitch = F width: bars meet the next diagonal, no gap (per brand pattern)
+  const UY = 20;     // vertical pitch between steps (units) — F = 2 stacked steps
+  const ORANGE = [255, 95, 0], WHITE = [255, 255, 255];
+
+  // ---------- timeline (seconds) ----------
+  const LOCK_END = 3.2;    // lockup: F + "Futured" wordmark
+  const MULT_END = 5.5;    // one F multiplies into the grid
+  const PAT_END  = 11.9;   // pattern lives: bars stretch in waves
+  const CONV_END = 14.1;   // grid collapses back into one F
+  const TOTAL    = 14.9;   // short hold, then loop
+
+  const PULSES = [
+    { at: 0.25, normalize: false },
+    { at: 1.90, normalize: false },
+    { at: 3.55, normalize: false },
+    { at: 5.00, normalize: true  },   // return to clean F's before converge
+  ];
+
+  // ---------- helpers ----------
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const easeIO = t => t < .5 ? 4*t*t*t : 1 - Math.pow(-2*t + 2, 3) / 2;
+  const stag = (P, d, sp) => clamp(P * (1 + sp) - d * sp, 0, 1);
+  const mixCol = (m, a) =>
+    `rgba(${Math.round(lerp(WHITE[0], ORANGE[0], m))},${Math.round(lerp(WHITE[1], ORANGE[1], m))},${Math.round(lerp(WHITE[2], ORANGE[2], m))},${a})`;
+
+  // ---------- canvas ----------
+  const cv = document.getElementById('stage');
+  const ctx = cv.getContext('2d');
+  const barEl = document.getElementById('bar');
+  let W = 0, H = 0, dpr = 1;
+
+  // ---------- grid state ----------
+  const ROWS = 14;                 // step rows (7 F rows)
+  let COLS = 0, S = 0;             // columns, px-per-unit
+  let GX = 0, GY = 0;              // grid origin (px)
+  let bigSf = 0, bigX = 0, bigY = 0;
+  let gridDiag = 1, maxDist = 1;
+  let steps = [];                  // per-step tween state
+  let fCells = [];                 // per-F cell info for multiply/converge
+  let centerIdx = 0;               // F cell nearest the screen center
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    S = (H * 0.78) / (ROWS * UY);
+    COLS = Math.max(6, Math.floor((W * 0.90) / (UX * S)));
+    const inkW = ((COLS - 1) * UX + FW) * S;
+    const inkH = ((ROWS - 1) * UY + STEP_H) * S;
+    GX = (W - inkW) / 2;
+    GY = (H - inkH) / 2;
+    gridDiag = Math.hypot(inkW, inkH);
+
+    bigSf = (Math.min(W, H) * 0.52) / F_H;
+    bigX = W / 2 - FW * bigSf / 2;
+    bigY = H / 2 - F_H * bigSf / 2;
+
+    steps = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        steps.push({
+          x: GX + c * UX * S, y: GY + r * UY * S, r, c,
+          ext0: 0, ext1: 0, a0: 1, a1: 1, tt0: 0, tt1: 0, fl: -1e9,
+        });
+      }
+    }
+    fCells = [];
+    maxDist = 1;
+    for (let fr = 0; fr < ROWS / 2; fr++) {
+      for (let c = 0; c < COLS; c++) {
+        const fx = GX + c * UX * S, fy = GY + fr * 2 * UY * S;
+        const d = Math.hypot(fx + FW * S / 2 - W / 2, fy + F_H * S / 2 - H / 2);
+        if (d > maxDist) maxDist = d;
+        fCells.push({ fx, fy, fr, c, d });
+      }
+    }
+    fCells.forEach(f => f.d /= maxDist);
+    centerIdx = 0;
+    fCells.forEach((f, i) => { if (f.d < fCells[centerIdx].d) centerIdx = i; });
+    fCells[centerIdx].center = true;
+  }
+
+  // ---------- drawing ----------
+  function stepPath(x, y, sf, arm) {
+    ctx.moveTo(x + LEG * sf, y);
+    ctx.lineTo(x, y + BAR * sf);
+    ctx.lineTo(x, y + STEP_H * sf);
+    ctx.lineTo(x + LEG * sf, y + STEP_H * sf);
+    ctx.lineTo(x + LEG * sf, y + BAR * sf);
+    ctx.lineTo(x + arm * sf, y + BAR * sf);
+    ctx.lineTo(x + arm * sf, y);
+    ctx.closePath();
+  }
+  function fPath(x, y, sf) {
+    stepPath(x, y, sf, FW);
+    stepPath(x, y + UY * sf, sf, FW);
+  }
+  function drawF(x, y, sf, fill) {
+    ctx.beginPath();
+    fPath(x, y, sf);
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+
+  // ---------- step tweens ----------
+  function evalStep(st, now) {
+    if (now >= st.tt1) return [st.ext1, st.a1];
+    if (now <= st.tt0) return [st.ext0, st.a0];
+    const k = easeIO((now - st.tt0) / (st.tt1 - st.tt0));
+    return [lerp(st.ext0, st.ext1, k), lerp(st.a0, st.a1, k)];
+  }
+
+  function firePulse(origin, normalize, now) {
+    // build a pattern layout per F-row: the extension unit is the WHOLE F —
+    // both of its bars stretch together, as in the brand pattern
+    const targets = new Array(steps.length);
+    for (let fr = 0; fr < ROWS / 2; fr++) {
+      let c = 0;
+      while (c < COLS) {
+        let len = 1;
+        if (!normalize) {
+          const rnd = Math.random();
+          len = rnd < 0.50 ? 1 : rnd < 0.78 ? 2 : rnd < 0.90 ? 3 : rnd < 0.97 ? 4 : 6;
+          len = Math.min(len, COLS - c);
+        }
+        for (const r of [2 * fr, 2 * fr + 1]) {
+          targets[r * COLS + c] = { ext: len - 1, a: 1 };
+          for (let k = 1; k < len; k++) targets[r * COLS + c + k] = { ext: 0, a: 0 };
+        }
+        c += len;
+      }
+    }
+    const flashable = [];
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i], t = targets[i];
+      const [ce, ca] = evalStep(st, now);
+      st.ext0 = ce; st.a0 = ca; st.ext1 = t.ext; st.a1 = t.a;
+      const d = Math.hypot(st.x + FW * S / 2 - origin.x, st.y + STEP_H * S / 2 - origin.y);
+      st.tt0 = now + (d / gridDiag) * 0.5;
+      st.tt1 = st.tt0 + 0.55;
+      // flash candidates: top steps of visible F's (whole F flashes together)
+      if (!normalize && t.a === 1 && st.r % 2 === 0) flashable.push(i);
+    }
+    if (!normalize && flashable.length) {
+      const n = 4 + Math.floor(Math.random() * 3);
+      for (let k = 0; k < n; k++) {
+        const i = flashable[Math.floor(Math.random() * flashable.length)];
+        const top = steps[i], bottom = steps[i + COLS];
+        const at = top.tt0 + 0.15;
+        top.fl = at;
+        if (bottom) bottom.fl = at;   // same instant for both bars of the F
+      }
+    }
+  }
+
+  function hardReset(now) {
+    for (const st of steps) {
+      st.ext0 = st.ext1 = 0; st.a0 = st.a1 = 1; st.tt0 = st.tt1 = now; st.fl = -1e9;
+    }
+  }
+
+  // ---------- scene parts ----------
+  function drawLockup(lt, now) {
+    // word fade/slide envelope
+    const env = easeIO(clamp((lt - 0.15) / 0.6, 0, 1)) *
+                (1 - easeIO(clamp((lt - (LOCK_END - 0.7)) / 0.55, 0, 1)));
+    const fontSize = F_H * bigSf * 0.30;
+    ctx.font = `600 ${fontSize}px Inter, -apple-system, 'Helvetica Neue', sans-serif`;
+    const wordW = ctx.measureText('Futured').width;
+    const gap = 16 * bigSf;
+    const shift = (gap + wordW) / 2 * env;
+    const fx = bigX - shift;
+
+    // orange breath: the whole mark tints to brand orange and back
+    const m = (lt > 1.2 && lt < 2.4) ? Math.sin(Math.PI * (lt - 1.2) / 1.2) * 0.85 : 0;
+    drawF(fx, bigY, bigSf, mixCol(m, 1));
+
+    if (env > 0.01) {
+      ctx.globalAlpha = env;
+      ctx.fillStyle = '#ffffff';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Futured', fx + FW * bigSf + gap, H / 2 + fontSize * 0.04);
+      ctx.globalAlpha = 1;
+    }
+
+  }
+
+  function drawScatter(P, converging) {
+    // The big F morphs into the center grid cell (the "protagonist"),
+    // while clones ripple outward/inward: each fades + slides a short
+    // 22% stretch along its radius — no stacking, no blob.
+    const TF = 0.22;
+    const gcx = W / 2 - FW * S / 2, gcy = H / 2 - F_H * S / 2;
+    for (const f of fCells) {
+      if (f.center) continue;
+      const q = converging
+        ? 1 - easeIO(stag(P, 1 - f.d, 0.85))   // outer F's dissolve first
+        : easeIO(stag(P, f.d, 0.85));          // inner F's spawn first
+      if (q <= 0.004) continue;
+      const a = Math.min(1, q / 0.25);
+      const k = lerp(0.8, 1, q), sf = S * k;
+      const x = f.fx + FW  * S * (1 - k) / 2 + (gcx - f.fx) * TF * (1 - q);
+      const y = f.fy + F_H * S * (1 - k) / 2 + (gcy - f.fy) * TF * (1 - q);
+      drawF(x, y, sf, a >= 0.996 ? '#ffffff' : `rgba(255,255,255,${a})`);
+    }
+    // protagonist on top: bigness 1 = lockup mark, 0 = its grid cell
+    const g = converging
+      ? easeIO(clamp((P - 0.5) / 0.5, 0, 1))
+      : 1 - easeIO(clamp(P / 0.5, 0, 1));
+    const cc = fCells[centerIdx];
+    drawF(lerp(cc.fx, bigX, g), lerp(cc.fy, bigY, g), lerp(S, bigSf, g), '#ffffff');
+  }
+
+  function drawPattern(now) {
+    // batch plain white steps in one path; draw faded/flashing ones individually
+    ctx.beginPath();
+    let batched = false;
+    const special = [];
+    for (const st of steps) {
+      const [ext, a] = evalStep(st, now);
+      if (a < 0.004) continue;
+      const flT = (now - st.fl) / 0.9;
+      const m = (flT > 0 && flT < 1) ? Math.sin(Math.PI * flT) * 0.92 : 0;
+      if (a > 0.996 && m < 0.004) {
+        stepPath(st.x, st.y, S, FW + ext * UX);
+        batched = true;
+      } else {
+        special.push([st, ext, a, m]);
+      }
+    }
+    if (batched) { ctx.fillStyle = '#ffffff'; ctx.fill(); }
+    for (const [st, ext, a, m] of special) {
+      ctx.beginPath();
+      stepPath(st.x, st.y, S, FW + ext * UX);
+      ctx.fillStyle = mixCol(m, a);
+      ctx.fill();
+    }
+  }
+
+  // ---------- main loop ----------
+  // ?t=<seconds> jumps into the timeline (handy for reviewing a specific phase)
+  let time = parseFloat(new URLSearchParams(location.search).get('t')) || 0;
+  let last = 0, paused = false;
+  const pulseFired = PULSES.map(() => -1);
+  let prevPhase = '';
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function render(now) {
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#050505';
+    ctx.fillRect(0, 0, W, H);
+
+    const loopN = Math.floor(time / TOTAL);
+    const lt = time - loopN * TOTAL;
+    let phase;
+
+    if (lt < LOCK_END) {
+      phase = 'lock';
+      drawLockup(lt, time);
+    } else if (lt < MULT_END) {
+      phase = 'mult';
+      drawScatter((lt - LOCK_END) / (MULT_END - LOCK_END));
+    } else if (lt < PAT_END) {
+      phase = 'pat';
+      for (let i = 0; i < PULSES.length; i++) {
+        const abs = loopN * TOTAL + MULT_END + PULSES[i].at;
+        if (time >= abs && pulseFired[i] !== loopN) {
+          pulseFired[i] = loopN;
+          // anchor tweens to the scheduled time so jumping into the
+          // timeline (?t=) lands on the correct pattern state
+          firePulse(
+            { x: GX + Math.random() * (COLS * UX * S), y: GY + Math.random() * (ROWS * UY * S) },
+            PULSES[i].normalize, abs
+          );
+        }
+      }
+      drawPattern(time);
+    } else if (lt < CONV_END) {
+      phase = 'conv';
+      if (prevPhase !== 'conv') hardReset(time);
+      drawScatter((lt - PAT_END) / (CONV_END - PAT_END), true);
+    } else {
+      phase = 'hold';
+      // merge snap: brief orange tint decaying to white
+      const m = Math.max(0, 1 - (lt - CONV_END) / 0.35) * 0.75;
+      drawF(bigX, bigY, bigSf, mixCol(m, 1));
+    }
+    prevPhase = phase;
+    barEl.style.width = (lt / TOTAL * 100) + '%';
+  }
+
+  function frame(ts) {
+    const dt = Math.min((ts - last) / 1000, 0.05);
+    last = ts;
+    if (!paused) time += dt;
+    render(time);
+    requestAnimationFrame(frame);
+  }
+
+  // ---------- input ----------
+  window.addEventListener('keydown', e => {
+    if (e.code === 'Space') { e.preventDefault(); paused = !paused; }
+  });
+  cv.addEventListener('click', e => {
+    const lt = time % TOTAL;
+    if (lt > MULT_END + 0.2 && lt < PAT_END - 1.4) {
+      firePulse({ x: e.clientX, y: e.clientY }, false, time);
+    }
+  });
+  window.addEventListener('resize', () => {
+    resize();
+    if (reduced) { time = 1.8; render(time); }
+  });
+
+  // ---------- go ----------
+  resize();
+  if (reduced) {
+    time = 1.8;          // static lockup frame for reduced-motion users
+    render(time);
+  } else {
+    requestAnimationFrame(ts => { last = ts; requestAnimationFrame(frame); });
+  }
+})();
+</script>
+</body>
+</html>
